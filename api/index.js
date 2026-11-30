@@ -69,7 +69,37 @@ async function fetchJson(url, options, timeoutMs) {
   }
 }
 
-async function searchWeb(query, timeoutMs) {
+function envFlag(name) {
+  return ["1", "true", "yes", "on"].includes(String(process.env[name] || "").trim().toLowerCase());
+}
+
+function searchProvider() {
+  const explicit = String(process.env.SEARCH_PROVIDER || "").trim().toLowerCase();
+  if (explicit === "keenable" || explicit === "serper") return explicit;
+  if (process.env.SERPER_API_KEY) return "serper";
+  if (process.env.KEENABLE_API_KEY || envFlag("KEENABLE_KEYLESS")) return "keenable";
+  return "";
+}
+
+function searchConfigured() {
+  const provider = searchProvider();
+  if (provider === "serper") return Boolean(process.env.SERPER_API_KEY);
+  if (provider === "keenable") return Boolean(process.env.KEENABLE_API_KEY || envFlag("KEENABLE_KEYLESS"));
+  return false;
+}
+
+function formatSearchItems(items, answerBox) {
+  const lines = items.slice(0, 3).map((item, i) => {
+    const title = String(item.title || "").slice(0, 180);
+    const snippet = String(item.snippet || "").slice(0, 350);
+    const link = String(item.link || item.url || "").slice(0, 240);
+    return `${i + 1}. ${title}: ${snippet} ${link}`.trim();
+  });
+  if (answerBox) lines.unshift(`Краткий ответ поисковика: ${String(answerBox).slice(0, 350)}`);
+  return lines.length ? lines.join("\n") : "";
+}
+
+async function searchWithSerper(query, timeoutMs) {
   const key = process.env.SERPER_API_KEY;
   if (!key || timeoutMs < 150) return "";
 
@@ -92,22 +122,52 @@ async function searchWeb(query, timeoutMs) {
       return "";
     }
 
-    const items = (Array.isArray(data.organic) ? data.organic : [])
-      .slice(0, 3)
-      .map((item, i) => {
-        const title = String(item.title || "").slice(0, 180);
-        const snippet = String(item.snippet || "").slice(0, 350);
-        const link = String(item.link || "").slice(0, 240);
-        return `${i + 1}. ${title}: ${snippet} ${link}`.trim();
-      });
-
+    const items = Array.isArray(data.organic) ? data.organic : [];
     const answerBox = data.answerBox?.answer || data.answerBox?.snippet;
-    if (answerBox) items.unshift(`Краткий ответ поисковика: ${String(answerBox).slice(0, 350)}`);
-    return items.length ? items.join("\n") : "";
+    return formatSearchItems(items, answerBox);
   } catch (error) {
     console.warn("Serper request did not finish in time; continuing without search.");
     return "";
   }
+}
+
+async function searchWithKeenable(query, timeoutMs) {
+  const key = String(process.env.KEENABLE_API_KEY || "").trim();
+  const keyless = !key && envFlag("KEENABLE_KEYLESS");
+  if ((!key && !keyless) || timeoutMs < 150) return "";
+
+  try {
+    const headers = { "Content-Type": "application/json" };
+    if (key) headers["X-API-Key"] = key;
+    else headers["X-Keenable-Title"] = "alice-gemini-serper-template";
+
+    const { response, data } = await fetchJson(
+      key ? "https://api.keenable.ai/v1/search" : "https://api.keenable.ai/v1/search/public",
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ query, max_results: 3 })
+      },
+      Math.min(SERPER_TIMEOUT_MS, timeoutMs)
+    );
+
+    if (!response.ok) {
+      console.warn("Keenable request failed with HTTP", response.status);
+      return "";
+    }
+
+    const items = Array.isArray(data.results) ? data.results : [];
+    return formatSearchItems(items);
+  } catch (error) {
+    console.warn("Keenable request did not finish in time; continuing without search.");
+    return "";
+  }
+}
+
+async function searchWeb(query, timeoutMs) {
+  return searchProvider() === "keenable"
+    ? searchWithKeenable(query, timeoutMs)
+    : searchWithSerper(query, timeoutMs);
 }
 
 async function askGemini(text, history, searchContext, timeoutMs) {
@@ -220,7 +280,7 @@ export default async function handler(req, res) {
 
   try {
     let searchContext = "";
-    if (isSearchIntent(text) && process.env.SERPER_API_KEY) {
+    if (isSearchIntent(text) && searchConfigured()) {
       // Search has a very short budget because Alice expects a response within 4.5 seconds.
       searchContext = await searchWeb(text, Math.min(SERPER_TIMEOUT_MS, Math.max(0, remainingMs() - 2600)));
     }
@@ -246,4 +306,4 @@ export default async function handler(req, res) {
   }
 }
 
-export { aliceResponse, fitAliceText, isSearchIntent, safeHistory };
+export { aliceResponse, fitAliceText, isSearchIntent, safeHistory, searchConfigured, searchProvider, searchWeb };
