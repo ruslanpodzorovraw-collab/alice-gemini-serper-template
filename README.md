@@ -32,6 +32,8 @@
 
 - **GEMINI_API_KEY** обязателен для ответов нейросети.
 - **SERPER_API_KEY** включает поиск в интернете. Если он не задан, обычные ответы Gemini всё равно работают, но поиск недоступен.
+
+- **KEENABLE_API_KEY** (optional) uses [Keenable](https://docs.keenable.ai) for the same web-search step when `SERPER_API_KEY` is not set. To use Keenable even when a Serper key is present, set `SEARCH_PROVIDER=keenable`. `KEENABLE_KEYLESS=1` turns on the public keyless tier (1,000 requests/hour per IP) as an explicit choice; prefer a key for anything beyond a first look.
 - **GEMINI_MODEL** необязателен. По умолчанию используется gemini-3.5-flash-lite. Если эта модель недоступна для вашего API-ключа, укажите точное имя другой доступной модели Gemini.
 
 Ключи вводятся только в **Vercel → Settings → Environment Variables**. Не размещайте их в исходном коде, GitHub, README, Яндекс Диалогах или сообщениях. Если ключ попал в открытый доступ, отзовите его и создайте новый.

@@ -61,3 +61,112 @@ test("launch request returns a valid Alice greeting without external API keys", 
   assert.match(payload.response.text, /Привет/);
   assert.equal(payload.response.end_session, false);
 });
+
+test("searchConfigured is false without keys and follows Serper then Keenable", async () => {
+  const previous = {
+    SERPER_API_KEY: process.env.SERPER_API_KEY,
+    KEENABLE_API_KEY: process.env.KEENABLE_API_KEY,
+    KEENABLE_KEYLESS: process.env.KEENABLE_KEYLESS,
+    SEARCH_PROVIDER: process.env.SEARCH_PROVIDER
+  };
+  const { searchConfigured, searchProvider } = await import("../api/index.js");
+  try {
+    delete process.env.SERPER_API_KEY;
+    delete process.env.KEENABLE_API_KEY;
+    delete process.env.KEENABLE_KEYLESS;
+    delete process.env.SEARCH_PROVIDER;
+    assert.equal(searchConfigured(), false);
+    assert.equal(searchProvider(), "");
+
+    process.env.SERPER_API_KEY = "serper-key";
+    process.env.KEENABLE_API_KEY = "keenable-key";
+    assert.equal(searchProvider(), "serper");
+    assert.equal(searchConfigured(), true);
+
+    process.env.SEARCH_PROVIDER = "keenable";
+    assert.equal(searchProvider(), "keenable");
+
+    delete process.env.SEARCH_PROVIDER;
+    delete process.env.SERPER_API_KEY;
+    assert.equal(searchProvider(), "keenable");
+    assert.equal(searchConfigured(), true);
+
+    delete process.env.KEENABLE_API_KEY;
+    process.env.KEENABLE_KEYLESS = "1";
+    assert.equal(searchProvider(), "keenable");
+    assert.equal(searchConfigured(), true);
+  } finally {
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+});
+
+test("searchWeb uses Keenable when only KEENABLE_API_KEY is set", async () => {
+  const previous = {
+    SERPER_API_KEY: process.env.SERPER_API_KEY,
+    KEENABLE_API_KEY: process.env.KEENABLE_API_KEY,
+    SEARCH_PROVIDER: process.env.SEARCH_PROVIDER
+  };
+  const { searchWeb } = await import("../api/index.js");
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, options });
+    return {
+      ok: true,
+      json: async () => ({ results: [{ title: "Example", snippet: "A page", url: "https://example.com" }] })
+    };
+  };
+  try {
+    delete process.env.SERPER_API_KEY;
+    delete process.env.SEARCH_PROVIDER;
+    process.env.KEENABLE_API_KEY = "test-keenable";
+    const text = await searchWeb("latest news", 600);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "https://api.keenable.ai/v1/search");
+    assert.equal(calls[0].options.headers["X-API-Key"], "test-keenable");
+    assert.match(text, /Example/);
+    assert.match(text, /https:\/\/example.com/);
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+});
+
+test("searchWeb keeps using Serper when both keys are set", async () => {
+  const previous = {
+    SERPER_API_KEY: process.env.SERPER_API_KEY,
+    KEENABLE_API_KEY: process.env.KEENABLE_API_KEY,
+    SEARCH_PROVIDER: process.env.SEARCH_PROVIDER
+  };
+  const { searchWeb } = await import("../api/index.js");
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, options });
+    return {
+      ok: true,
+      json: async () => ({ organic: [{ title: "Serper Hit", snippet: "From Google", link: "https://serper.example" }] })
+    };
+  };
+  try {
+    delete process.env.SEARCH_PROVIDER;
+    process.env.SERPER_API_KEY = "serper-key";
+    process.env.KEENABLE_API_KEY = "keenable-key";
+    const text = await searchWeb("latest news", 600);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "https://google.serper.dev/search");
+    assert.match(text, /Serper Hit/);
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+});
