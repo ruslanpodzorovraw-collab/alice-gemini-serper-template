@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { aliceResponse, fitAliceText, isSearchIntent, safeHistory } from "../api/index.js";
+import { aliceResponse, fitAliceText, handleRequest, isSearchIntent, safeHistory } from "../api/index.js";
 
 test("Alice response uses required response envelope", () => {
   const result = aliceResponse("Привет", false, [{ role: "user", text: "тест" }]);
@@ -62,8 +62,7 @@ test("launch request returns a valid Alice greeting without external API keys", 
   assert.equal(payload.response.end_session, false);
 });
 
-test("search results that take longer than 600 ms still reach Gemini", async (t) => {
-  const handler = (await import("../api/index.js")).default;
+test("background search responds immediately and returns an answer on a later turn", async (t) => {
   const keys = { SERPER_API_KEY: "test-serper", GEMINI_API_KEY: "test-gemini" };
   for (const [name, value] of Object.entries(keys)) {
     const previous = process.env[name];
@@ -79,7 +78,7 @@ test("search results that take longer than 600 ms still reach Gemini", async (t)
   t.mock.method(globalThis, "fetch", async (url, options) => {
     if (new URL(url).hostname === "google.serper.dev") {
       await new Promise((resolve, reject) => {
-        setTimeout(resolve, 1100);
+        setTimeout(resolve, 2000);
         options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true });
       });
       return Response.json({ organic: [{ title: "Тестовый источник" }] });
@@ -89,14 +88,81 @@ test("search results that take longer than 600 ms still reach Gemini", async (t)
     return Response.json({ candidates: [{ content: { parts: [{ text: "Ответ с результатом поиска" }] } }] });
   });
 
+  const entries = new Map();
+  let stallCacheRead = false;
+  let missCacheRead = false;
+  const cache = {
+    async get(key) {
+      if (stallCacheRead) return new Promise(() => {});
+      if (missCacheRead) return null;
+      return entries.get(key);
+    },
+    async set(key, value, options) {
+      assert.equal(options.ttl, 120);
+      entries.set(key, value);
+    }
+  };
+  let backgroundWork;
+  const services = {
+    openCache: () => cache,
+    schedule: (work) => { backgroundWork = work; }
+  };
   const res = {
     status() { return this; },
     json(value) { return value; }
   };
-  const pending = handler({ method: "POST", body: { request: { command: "Найди свежие данные" } } }, res);
-  t.mock.timers.tick(1100);
-  const payload = await pending;
+  const ask = (command, sessionState, sessionId = "alice-session") => handleRequest({
+    method: "POST",
+    body: {
+      request: { command },
+      session: { session_id: sessionId },
+      state: { session: sessionState }
+    }
+  }, res, services);
 
+  const started = await ask("Найди свежие данные", {
+    history: [{ role: "user", text: "д".repeat(1200) }]
+  });
+  assert.match(started.response.text, /Поищу/);
+  assert.ok(started.session_state.pendingSearch);
+  assert.ok(Buffer.byteLength(JSON.stringify(started.session_state), "utf8") <= 1024);
+  assert.equal(geminiPrompt, undefined);
+
+  const waiting = await ask("А что ты нашла?", started.session_state);
+  assert.match(waiting.response.text, /пока не готов/);
+  assert.deepEqual(waiting.session_state.pendingSearch, started.session_state.pendingSearch);
+
+  t.mock.timers.tick(2000);
+  await backgroundWork;
   assert.match(geminiPrompt, /Тестовый источник/);
-  assert.equal(payload.response.text, "Ответ с результатом поиска");
+
+  const anotherSession = await ask("Что нашла?", started.session_state, "another-session");
+  assert.doesNotMatch(anotherSession.response.text, /Ответ с результатом поиска/);
+
+  t.mock.timers.tick(13000);
+  stallCacheRead = true;
+  const slowRead = ask("Что нашла?", waiting.session_state);
+  t.mock.timers.tick(1000);
+  assert.deepEqual((await slowRead).session_state.pendingSearch, started.session_state.pendingSearch);
+  stallCacheRead = false;
+  missCacheRead = true;
+  const missing = await ask("Что нашла?", waiting.session_state);
+  assert.deepEqual(missing.session_state.pendingSearch, started.session_state.pendingSearch);
+  missCacheRead = false;
+
+  const completed = await ask("Что нашла?", missing.session_state);
+  assert.equal(completed.response.text, "Ответ с результатом поиска");
+  assert.equal(completed.session_state.pendingSearch, undefined);
+  assert.deepEqual(completed.session_state.history, [
+    { role: "user", text: "Найди свежие данные" },
+    { role: "model", text: "Ответ с результатом поиска" }
+  ]);
+
+  await ask("Готово", completed.session_state);
+  assert.equal(geminiPrompt, "Готово");
+
+  t.mock.timers.tick(120000);
+  const expired = await ask("Что нашла?", started.session_state);
+  assert.match(expired.response.text, /Не удалось получить данные/);
+  assert.equal(expired.session_state.pendingSearch, undefined);
 });
