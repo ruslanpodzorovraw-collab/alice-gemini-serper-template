@@ -3,7 +3,9 @@ const MAX_HISTORY_MESSAGES = 8;
 const MAX_HISTORY_MESSAGE_CHARS = 1200;
 const MAX_ALICE_TEXT = 1024;
 const TOTAL_RESPONSE_BUDGET_MS = 3600;
-const SERPER_TIMEOUT_MS = 600;
+const RESPONSE_MARGIN_MS = 300;
+const SERPER_TIMEOUT_MS = 1400;
+const GEMINI_RESERVED_MS = 1900;
 const GEMINI_TIMEOUT_MS = 2500;
 
 const SYSTEM_PROMPT = [
@@ -221,15 +223,15 @@ export default async function handler(req, res) {
   try {
     let searchContext = "";
     if (isSearchIntent(text) && process.env.SERPER_API_KEY) {
-      // Search has a very short budget because Alice expects a response within 4.5 seconds.
-      searchContext = await searchWeb(text, Math.min(SERPER_TIMEOUT_MS, Math.max(0, remainingMs() - 2600)));
+      // Leave time for Gemini and for preparing the webhook response.
+      searchContext = await searchWeb(text, remainingMs() - GEMINI_RESERVED_MS - RESPONSE_MARGIN_MS);
     }
 
     const answer = await askGemini(
       text,
       oldHistory,
       searchContext,
-      Math.max(0, Math.min(GEMINI_TIMEOUT_MS, remainingMs() - 600))
+      remainingMs() - RESPONSE_MARGIN_MS
     );
 
     const history = [
