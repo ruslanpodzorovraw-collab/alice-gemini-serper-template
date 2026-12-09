@@ -1,12 +1,19 @@
+import { createHash, randomUUID } from "node:crypto";
+import { getCache, waitUntil } from "@vercel/functions";
+
 const DEFAULT_MODEL = "gemini-3.5-flash-lite";
 const MAX_HISTORY_MESSAGES = 8;
 const MAX_HISTORY_MESSAGE_CHARS = 1200;
 const MAX_ALICE_TEXT = 1024;
+const MAX_SESSION_STATE_BYTES = 1000;
 const TOTAL_RESPONSE_BUDGET_MS = 3600;
 const RESPONSE_MARGIN_MS = 300;
-const SERPER_TIMEOUT_MS = 1400;
-const GEMINI_RESERVED_MS = 1900;
 const GEMINI_TIMEOUT_MS = 2500;
+const BACKGROUND_SEARCH_TIMEOUT_MS = 4000;
+const BACKGROUND_GEMINI_TIMEOUT_MS = 4000;
+const SEARCH_CACHE_READ_TIMEOUT_MS = 1000;
+const SEARCH_TTL_SECONDS = 120;
+const SEARCH_UNAVAILABLE = "Не удалось получить данные из интернета. Попробуй начать поиск ещё раз.";
 
 const SYSTEM_PROMPT = [
   "Ты — полезный голосовой помощник в навыке Яндекс Алисы.",
@@ -16,14 +23,20 @@ const SYSTEM_PROMPT = [
   "Если не знаешь ответа, честно скажи об этом."
 ].join(" ");
 
-function aliceResponse(text, endSession = false, history = []) {
+function aliceResponse(text, endSession = false, history = [], pendingSearch) {
+  const sessionState = { history: safeHistory(history) };
+  if (pendingSearch) sessionState.pendingSearch = pendingSearch;
+  while (sessionState.history.length && Buffer.byteLength(JSON.stringify(sessionState), "utf8") > MAX_SESSION_STATE_BYTES) {
+    sessionState.history.shift();
+  }
+
   return {
     version: "1.0",
     response: {
       text: fitAliceText(text),
       end_session: endSession
     },
-    session_state: { history }
+    session_state: sessionState
   };
 }
 
@@ -49,6 +62,24 @@ function fitAliceText(value) {
 
 function isSearchIntent(text) {
   return /\b(latest|today|current|news|weather|price|exchange rate|recent|search|look up)\b|сегодня|сейчас|последн|новост|погод|курс валют|найди|поищи|актуальн|сколько стоит|свежие данные/i.test(text);
+}
+
+function isSearchFollowUp(text, pendingSearch) {
+  const command = text.toLowerCase().replace(/ё/g, "е").replace(/[^а-я\s]/g, " ").replace(/\s+/g, " ").trim();
+  if (/^(?:а |ну )?(?:что (?:ты )?нашла|результат поиска)$/.test(command)) return true;
+  return Boolean(pendingSearch) &&
+    /^(?:а |ну )?(?:что получилось|есть результат|уже готово|готово|покажи результат)$/.test(command);
+}
+
+function searchCacheKey(sessionId, searchId) {
+  const digest = createHash("sha256").update(JSON.stringify([sessionId, searchId])).digest("hex");
+  return `alice-search-v1:${digest}`;
+}
+
+function getPendingSearch(value) {
+  if (typeof value?.id !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value.id)) return;
+  if (!Number.isSafeInteger(value.startedAt) || value.startedAt < 0 || value.startedAt > Date.now()) return;
+  return { id: value.id, startedAt: value.startedAt };
 }
 
 function safeHistory(history) {
@@ -86,7 +117,7 @@ async function searchWeb(query, timeoutMs) {
         },
         body: JSON.stringify({ q: query, gl: "ru", hl: "ru", num: 3 })
       },
-      Math.min(SERPER_TIMEOUT_MS, timeoutMs)
+      timeoutMs
     );
 
     if (!response.ok) {
@@ -107,7 +138,7 @@ async function searchWeb(query, timeoutMs) {
     if (answerBox) items.unshift(`Краткий ответ поисковика: ${String(answerBox).slice(0, 350)}`);
     return items.length ? items.join("\n") : "";
   } catch (error) {
-    console.warn("Serper request did not finish in time; continuing without search.");
+    console.warn("Serper search failed:", error?.name || "unknown error");
     return "";
   }
 }
@@ -147,7 +178,7 @@ async function askGemini(text, history, searchContext, timeoutMs) {
         }
       })
     },
-    Math.min(GEMINI_TIMEOUT_MS, timeoutMs)
+    timeoutMs
   );
 
   if (!response.ok) {
@@ -174,6 +205,39 @@ async function askGemini(text, history, searchContext, timeoutMs) {
   return answer;
 }
 
+async function completeSearch(cache, key, query, history) {
+  let result = { status: "unavailable" };
+  try {
+    const sources = await searchWeb(query, BACKGROUND_SEARCH_TIMEOUT_MS);
+    if (sources) {
+      const answer = await askGemini(query, history, sources, BACKGROUND_GEMINI_TIMEOUT_MS);
+      result = { status: "ready", query, answer };
+    }
+  } catch (error) {
+    console.warn("Background search could not prepare an answer:", error?.name || "unknown error");
+  }
+
+  try {
+    await cache.set(key, result, { ttl: SEARCH_TTL_SECONDS });
+  } catch (error) {
+    console.warn("Background search could not save its result:", error?.name || "unknown error");
+  }
+}
+
+async function readSearch(cache, key) {
+  let timer;
+  try {
+    const deadline = new Promise((resolve) => {
+      timer = setTimeout(resolve, SEARCH_CACHE_READ_TIMEOUT_MS);
+    });
+    return await Promise.race([cache.get(key), deadline]);
+  } catch (error) {
+    console.warn("Background search result could not be read:", error?.name || "unknown error");
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function errorForUser(error) {
   switch (error?.message) {
     case "MISSING_GEMINI_KEY":
@@ -192,7 +256,7 @@ function errorForUser(error) {
   }
 }
 
-export default async function handler(req, res) {
+async function handleRequest(req, res, { openCache, schedule }) {
   if (req.method === "GET") {
     return res.status(200).json({
       ok: true,
@@ -211,27 +275,61 @@ export default async function handler(req, res) {
   const body = req.body && typeof req.body === "object" ? req.body : {};
   const text = String(body?.request?.command || body?.request?.original_utterance || "").trim();
   const oldHistory = safeHistory(body?.state?.session?.history);
+  const sessionId = typeof body.session?.session_id === "string" ? body.session.session_id : "";
+  const pendingSearch = getPendingSearch(body?.state?.session?.pendingSearch);
 
   if (!text) {
     return res.status(200).json(aliceResponse(
       "Привет! Я могу ответить на вопрос или найти актуальную информацию. Что хочешь узнать?",
       false,
-      oldHistory
+      oldHistory,
+      pendingSearch
     ));
   }
 
   try {
-    let searchContext = "";
-    if (isSearchIntent(text) && process.env.SERPER_API_KEY) {
-      // Leave time for Gemini and for preparing the webhook response.
-      searchContext = await searchWeb(text, remainingMs() - GEMINI_RESERVED_MS - RESPONSE_MARGIN_MS);
+    if (isSearchFollowUp(text, pendingSearch)) {
+      if (!sessionId || !pendingSearch) {
+        return res.status(200).json(aliceResponse("Нет активного поиска. Скажи, что найти.", false, oldHistory));
+      }
+
+      const age = Date.now() - pendingSearch.startedAt;
+      if (age >= SEARCH_TTL_SECONDS * 1000) {
+        return res.status(200).json(aliceResponse(SEARCH_UNAVAILABLE, false, oldHistory));
+      }
+
+      const result = await readSearch(openCache(), searchCacheKey(sessionId, pendingSearch.id));
+      if (result?.status === "ready") {
+        const history = [
+          ...oldHistory,
+          { role: "user", text: result.query },
+          { role: "model", text: fitAliceText(result.answer) }
+        ];
+        return res.status(200).json(aliceResponse(result.answer, false, history));
+      }
+      if (result?.status === "unavailable") {
+        return res.status(200).json(aliceResponse(SEARCH_UNAVAILABLE, false, oldHistory));
+      }
+      return res.status(200).json(aliceResponse(
+        "Результат пока не готов. Спроси «Что нашла?» через пару секунд.", false, oldHistory, pendingSearch
+      ));
+    }
+
+    if (sessionId && isSearchIntent(text) && process.env.SERPER_API_KEY) {
+      if (!process.env.GEMINI_API_KEY) throw new Error("MISSING_GEMINI_KEY");
+      const search = { id: randomUUID(), startedAt: Date.now() };
+      const query = text.slice(0, MAX_HISTORY_MESSAGE_CHARS);
+      schedule(completeSearch(openCache(), searchCacheKey(sessionId, search.id), query, oldHistory));
+      return res.status(200).json(aliceResponse(
+        "Поищу в интернете. Через несколько секунд спроси «Что нашла?».", false, oldHistory, search
+      ));
     }
 
     const answer = await askGemini(
       text,
       oldHistory,
-      searchContext,
-      remainingMs() - RESPONSE_MARGIN_MS
+      "",
+      Math.min(GEMINI_TIMEOUT_MS, remainingMs() - RESPONSE_MARGIN_MS)
     );
 
     const history = [
@@ -240,12 +338,19 @@ export default async function handler(req, res) {
       { role: "model", text: answer.slice(0, MAX_HISTORY_MESSAGE_CHARS) }
     ].slice(-MAX_HISTORY_MESSAGES);
 
-    return res.status(200).json(aliceResponse(answer, false, history));
+    return res.status(200).json(aliceResponse(answer, false, history, pendingSearch));
   } catch (error) {
-    const safeError = error?.message === "AbortError" ? "TIME_BUDGET_EXHAUSTED" : error;
+    const safeError = error?.name === "AbortError" ? { message: "TIME_BUDGET_EXHAUSTED" } : error;
     console.warn("Alice webhook returned a fallback response:", safeError?.message || "unknown error");
-    return res.status(200).json(aliceResponse(errorForUser(safeError), false, oldHistory));
+    return res.status(200).json(aliceResponse(errorForUser(safeError), false, oldHistory, pendingSearch));
   }
 }
 
-export { aliceResponse, fitAliceText, isSearchIntent, safeHistory };
+export default function handler(req, res) {
+  return handleRequest(req, res, {
+    openCache: () => getCache({ keyHashFunction: (key) => key }),
+    schedule: waitUntil
+  });
+}
+
+export { aliceResponse, fitAliceText, handleRequest, isSearchIntent, safeHistory };
