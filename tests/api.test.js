@@ -61,3 +61,42 @@ test("launch request returns a valid Alice greeting without external API keys", 
   assert.match(payload.response.text, /Привет/);
   assert.equal(payload.response.end_session, false);
 });
+
+test("search results that take longer than 600 ms still reach Gemini", async (t) => {
+  const handler = (await import("../api/index.js")).default;
+  const keys = { SERPER_API_KEY: "test-serper", GEMINI_API_KEY: "test-gemini" };
+  for (const [name, value] of Object.entries(keys)) {
+    const previous = process.env[name];
+    t.after(() => {
+      if (previous === undefined) delete process.env[name];
+      else process.env[name] = previous;
+    });
+    process.env[name] = value;
+  }
+
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  let geminiPrompt;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (new URL(url).hostname === "google.serper.dev") {
+      await new Promise((resolve, reject) => {
+        setTimeout(resolve, 1100);
+        options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true });
+      });
+      return Response.json({ organic: [{ title: "Тестовый источник" }] });
+    }
+
+    geminiPrompt = JSON.parse(options.body).contents.at(-1).parts[0].text;
+    return Response.json({ candidates: [{ content: { parts: [{ text: "Ответ с результатом поиска" }] } }] });
+  });
+
+  const res = {
+    status() { return this; },
+    json(value) { return value; }
+  };
+  const pending = handler({ method: "POST", body: { request: { command: "Найди свежие данные" } } }, res);
+  t.mock.timers.tick(1100);
+  const payload = await pending;
+
+  assert.match(geminiPrompt, /Тестовый источник/);
+  assert.equal(payload.response.text, "Ответ с результатом поиска");
+});
